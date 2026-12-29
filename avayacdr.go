@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"fmt"
 	_ "github.com/go-sql-driver/mysql"
+	"io"
 	"io/ioutil"
 	"net"
 	"net/http"
@@ -143,6 +144,16 @@ func IsNumber(teststring string) bool {
 	return re.Match([]byte(strings.TrimSpace(teststring)))
 }
 
+func newCDRScanner(ctx context.Context, r io.Reader) *bufio.Scanner {
+	scanner := bufio.NewScanner(r)
+	scanner.Split(func(data []byte, atEOF bool) (int, []byte, error) {
+		// При ошибке или остановке принимаем только строки, завершённые переводом строки.
+		cleanEOF := atEOF && scanner.Err() == nil && ctx.Err() == nil
+		return bufio.ScanLines(data, cleanEOF)
+	})
+	return scanner
+}
+
 func (srv *Server) handle(ctx context.Context, raw net.Conn) {
 	defer srv.wg.Done()
 	conn := &Conn{Conn: raw, IdleTimeout: srv.IdleTimeout}
@@ -161,9 +172,8 @@ func (srv *Server) handle(ctx context.Context, raw net.Conn) {
 		Timelocation = time.UTC
 	}
 
-	r := bufio.NewReader(conn)
 	w := bufio.NewWriter(conn)
-	scanr := bufio.NewScanner(r)
+	scanr := newCDRScanner(ctx, conn)
 
 	stmt, err := db.Prepare(`
 					INSERT INTO powerccdr(tm, originaldt, duration, called, calling, cond) 
@@ -180,16 +190,10 @@ func (srv *Server) handle(ctx context.Context, raw net.Conn) {
 		case <-ctx.Done():
 			return
 		default:
-			scanned := scanr.Scan()
-			// При ошибке чтения Scan может вернуть незавершённую строку.
-			if ctx.Err() != nil {
-				return
-			}
-			if err := scanr.Err(); err != nil {
-				fmt.Println(err, conn.RemoteAddr())
-				return
-			}
-			if !scanned {
+			if !scanr.Scan() {
+				if err := scanr.Err(); err != nil && ctx.Err() == nil {
+					fmt.Println(err, conn.RemoteAddr())
+				}
 				return
 			}
 

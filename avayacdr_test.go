@@ -7,7 +7,9 @@ import (
 	"errors"
 	"io"
 	"net"
+	"strings"
 	"testing"
+	"testing/iotest"
 	"time"
 )
 
@@ -64,6 +66,7 @@ func TestHandleIdleConnection(t *testing.T) {
 			if err := peer.SetDeadline(time.Now().Add(2 * time.Second)); err != nil {
 				t.Fatal(err)
 			}
+			start := time.Now()
 			if _, err := peer.Write([]byte("partial")); err != nil {
 				t.Fatal(err)
 			}
@@ -73,6 +76,9 @@ func TestHandleIdleConnection(t *testing.T) {
 			if _, err := peer.Read(make([]byte, 1)); !errors.Is(err, io.EOF) {
 				t.Fatalf("expected server to close the connection, got %v", err)
 			}
+			if elapsed := time.Since(start); !tc.cancel && elapsed < tc.timeout {
+				t.Fatalf("connection closed after %v, before the %v idle timeout", elapsed, tc.timeout)
+			}
 			server.wg.Wait()
 			if !tc.cancel && conn.deadlines < 2 {
 				t.Error("deadline was not renewed after receiving data")
@@ -81,5 +87,22 @@ func TestHandleIdleConnection(t *testing.T) {
 				t.Error("deadline set with idle timeout disabled")
 			}
 		})
+	}
+}
+
+func TestCDRScannerOnShutdown(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	// Return data and the connection error in the same read.
+	input := iotest.DataErrReader(io.MultiReader(
+		strings.NewReader("complete\r\npartial"), iotest.ErrReader(net.ErrClosed),
+	))
+	scanner := newCDRScanner(ctx, input)
+	cancel()
+	if !scanner.Scan() || scanner.Text() != "complete" {
+		t.Fatal("lost the complete record during shutdown")
+	}
+	if scanner.Scan() {
+		t.Fatalf("unexpected partial record: %q", scanner.Text())
 	}
 }
