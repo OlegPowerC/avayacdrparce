@@ -28,9 +28,10 @@ const AvayaDateFormat = "010206 1504"
 const AvayaMsgLen = 95
 
 type Server struct {
-	Addr string
-	wg   *sync.WaitGroup
-	quit chan struct{}
+	Addr        string
+	IdleTimeout time.Duration
+	wg          *sync.WaitGroup
+	quit        chan struct{}
 }
 
 type Conn struct {
@@ -39,18 +40,24 @@ type Conn struct {
 }
 
 func (c *Conn) Write(p []byte) (int, error) {
-	c.updateDeadline()
+	if err := c.updateDeadline(); err != nil {
+		return 0, err
+	}
 	return c.Conn.Write(p)
 }
 
 func (c *Conn) Read(b []byte) (int, error) {
-	c.updateDeadline()
+	if err := c.updateDeadline(); err != nil {
+		return 0, err
+	}
 	return c.Conn.Read(b)
 }
 
-func (c *Conn) updateDeadline() {
-	idleDeadline := time.Now().Add(c.IdleTimeout)
-	c.Conn.SetDeadline(idleDeadline)
+func (c *Conn) updateDeadline() error {
+	if c.IdleTimeout <= 0 {
+		return nil
+	}
+	return c.Conn.SetDeadline(time.Now().Add(c.IdleTimeout))
 }
 
 type CDR_Record_1 struct {
@@ -77,9 +84,10 @@ type CDR_Record_offsett struct {
 
 func NewServer(addr string) *Server {
 	return &Server{
-		Addr: addr,
-		wg:   &sync.WaitGroup{},
-		quit: make(chan struct{}),
+		Addr:        addr,
+		IdleTimeout: 24 * time.Hour,
+		wg:          &sync.WaitGroup{},
+		quit:        make(chan struct{}),
 	}
 }
 
@@ -135,11 +143,16 @@ func IsNumber(teststring string) bool {
 	return re.Match([]byte(strings.TrimSpace(teststring)))
 }
 
-func (srv *Server) handle(ctx context.Context, conn net.Conn) {
+func (srv *Server) handle(ctx context.Context, raw net.Conn) {
+	defer srv.wg.Done()
+	conn := &Conn{Conn: raw, IdleTimeout: srv.IdleTimeout}
+	// При остановке сервиса прерываем Scan, не дожидаясь таймаута.
+	closeConn := sync.OnceFunc(func() { conn.Close() })
+	stop := context.AfterFunc(ctx, closeConn)
 	defer func() {
-		srv.wg.Done()
+		stop()
+		closeConn()
 		fmt.Println("Закрыто соединение:", conn.RemoteAddr())
-		conn.Close()
 	}()
 
 	Timelocation, Ltimeloc := time.LoadLocation(Timezone)
@@ -168,11 +181,15 @@ func (srv *Server) handle(ctx context.Context, conn net.Conn) {
 			return
 		default:
 			scanned := scanr.Scan()
+			// При ошибке чтения Scan может вернуть незавершённую строку.
+			if ctx.Err() != nil {
+				return
+			}
+			if err := scanr.Err(); err != nil {
+				fmt.Println(err, conn.RemoteAddr())
+				return
+			}
 			if !scanned {
-				if err := scanr.Err(); err != nil {
-					fmt.Println(err, conn.RemoteAddr())
-					return
-				}
 				return
 			}
 
@@ -282,13 +299,14 @@ func (srv *Server) ListenAndServe(ctx context.Context) error {
 
 // Описание JSON параметров для работы с базой данных
 type params struct {
-	Databasename     string `json:"dbname"`
-	Databaseuser     string `json:"dbuser"`
-	Databaseurl      string `json:"dburl"`
-	Debuggmode       int    `json:"debugmode"`
-	Sendsmsurl       string `json:"smsurl"`
-	Companyname      string `json:"company"`
-	DatetimeLocation string `json:"location"`
+	Databasename       string  `json:"dbname"`
+	Databaseuser       string  `json:"dbuser"`
+	Databaseurl        string  `json:"dburl"`
+	Debuggmode         int     `json:"debugmode"`
+	Sendsmsurl         string  `json:"smsurl"`
+	Companyname        string  `json:"company"`
+	DatetimeLocation   string  `json:"location"`
+	IdleTimeoutSeconds *uint32 `json:"idle_timeout_seconds"`
 }
 
 var recoffset CDR_Record_offsett
@@ -317,7 +335,10 @@ func main() {
 		fmt.Println("Ошибка:", err)
 	}
 
-	json.Unmarshal(FData, &JParams)
+	if err := json.Unmarshal(FData, &JParams); err != nil {
+		fmt.Println("Ошибка чтения настроек:", err)
+		os.Exit(1)
+	}
 	ldebuggmode = JParams.Debuggmode
 	comname = JParams.Companyname
 	SMSurl = JParams.Sendsmsurl
@@ -361,6 +382,9 @@ func main() {
 	}
 	fmt.Println("Старт CDR сервиса")
 	s1 := NewServer(":5001")
+	if JParams.IdleTimeoutSeconds != nil {
+		s1.IdleTimeout = time.Duration(*JParams.IdleTimeoutSeconds) * time.Second
+	}
 
 	//Ждем сигнал и завершаем все потоки
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM, syscall.SIGQUIT, syscall.SIGKILL)
